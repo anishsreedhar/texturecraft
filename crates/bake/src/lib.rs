@@ -48,7 +48,7 @@ pub use bake_paint_map::BakePaintMap;
 
 pub const MAX_RESOLUTION: u32 = 8192;
 pub const MAX_RAYS: u32 = 4096;
-pub const MAX_TEXELS: u64 = 1 << 27;
+pub const MAX_TEXELS: u64 = 1 << 30;
 // Bound each supersampled G-buffer to roughly 200 MB
 const STRIP_TEXELS: usize = 1 << 24;
 const BATCH: usize = 1 << 18;

@@ -65,7 +65,7 @@ const MAX_ENTRIES: usize = 100_000;
 /// Bound ZIP index parsing before the archive exposes its entry count.
 const MAX_ZIP_METADATA_BYTES: u64 = 32 << 20;
 /// Largest image (texels) of a texture set or baked map: UV-tiled sets hold several tiles.
-const MAX_TEXELS: u64 = 1 << 28;
+const MAX_TEXELS: u64 = 1 << 30;
 
 mod bake_paint_data;
 mod recovery;
