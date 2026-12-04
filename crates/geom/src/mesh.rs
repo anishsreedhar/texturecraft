@@ -1,6 +1,7 @@
 //! The internal triangle mesh.
 
 use glam::{Vec2, Vec3, Vec4};
+use rayon::prelude::*;
 
 use crate::{GeomError, Result};
 
@@ -55,6 +56,10 @@ pub struct Mesh {
 /// its edge 2 (last corner back to the first), the second as its edge 0.
 const QUAD_FIRST_MARK: u8 = 0b100;
 const QUAD_SECOND_MARK: u8 = 0b001;
+
+/// Meshes with more MikkTSpace faces than this generate tangents in parallel batches of about
+/// this many faces ([`Mesh::tangent_batches`]); smaller meshes take one pass.
+const TANGENT_BATCH_FACES: usize = 1 << 15;
 
 /// Hard cap on mesh size accepted from files (triangles).
 pub const MAX_TRIANGLES: usize = 20_000_000;
@@ -353,9 +358,17 @@ impl Mesh {
             self.simple_tangents();
         } else {
             let faces = self.tangent_faces();
-            let mut g = Mikk { mesh: self, faces };
-            if !mikktspace::generate_tangents(&mut g) {
-                self.simple_tangents();
+            let face_count = if faces.is_empty() { self.indices.len() / 3 } else { faces.len() };
+            let batches = if face_count > TANGENT_BATCH_FACES { self.tangent_batches(&faces, TANGENT_BATCH_FACES) } else { Vec::new() };
+            if batches.len() > 1 {
+                if !self.batched_tangents(&faces, &batches) {
+                    self.simple_tangents();
+                }
+            } else {
+                let mut g = Mikk { mesh: self, faces };
+                if !mikktspace::generate_tangents(&mut g) {
+                    self.simple_tangents();
+                }
             }
         }
         for (t, n) in self.tangents.iter_mut().zip(&self.normals) {
@@ -364,6 +377,142 @@ impl Mesh {
             let o = (v - *n * n.dot(v)).try_normalize().unwrap_or_else(|| n.any_orthonormal_vector());
             *t = o.extend(if t.w < 0.0 { -1.0 } else { 1.0 });
         }
+    }
+
+    /// The vertex indices of MikkTSpace face `face` (`faces` empty: the triangles of `indices`).
+    fn tangent_face_corners<'a>(&'a self, faces: &'a [TangentFace], face: usize) -> &'a [u32] {
+        match faces.get(face) {
+            Some(f) => f.corners.get(..f.count).unwrap_or_default(),
+            None => self.indices.get(face * 3..face * 3 + 3).unwrap_or_default(),
+        }
+    }
+
+    /// Faces split into batches of whole MikkTSpace parts, each part's faces in their order.
+    ///
+    /// MikkTSpace welds corners with the same position, normal and texture coordinate, and only
+    /// faces joined through welded corners share tangent spaces. Parts joined that way never
+    /// affect each other, so each batch runs on its own and writes only its parts' vertices, in
+    /// the order a single pass would. A batch closes once it holds `batch_faces` faces (a larger
+    /// part keeps its faces together in one batch).
+    fn tangent_batches(&self, faces: &[TangentFace], batch_faces: usize) -> Vec<Vec<u32>> {
+        let face_count = if faces.is_empty() { self.indices.len() / 3 } else { faces.len() };
+        let vertex_count = self.positions.len();
+
+        // Union-find over vertices, with path halving
+        let mut parent: Vec<u32> = (0..vertex_count as u32).collect();
+        fn find(parent: &mut [u32], mut v: u32) -> u32 {
+            while parent[v as usize] != v {
+                let grand = parent[parent[v as usize] as usize];
+                parent[v as usize] = grand;
+                v = grand;
+            }
+            v
+        }
+        fn union(parent: &mut [u32], a: u32, b: u32) {
+            let (a, b) = (find(parent, a), find(parent, b));
+            if a != b {
+                parent[a.max(b) as usize] = a.min(b);
+            }
+        }
+
+        // Join the vertices MikkTSpace welds, with the values its callbacks report (`+ 0.0` makes
+        // -0.0 and 0.0 one key, as MikkTSpace's `==` does; joining more than it welds is harmless)
+        let mut keyed: Vec<([u32; 8], u32)> = (0..vertex_count)
+            .into_par_iter()
+            .map(|v| {
+                let p = self.positions[v];
+                let n = self.normals.get(v).copied().unwrap_or(Vec3::Y);
+                let uv = self.uvs.get(v).copied().unwrap_or_default();
+                ([p.x, p.y, p.z, n.x, n.y, n.z, uv.x, 1.0 - uv.y].map(|x| (x + 0.0).to_bits()), v as u32)
+            })
+            .collect();
+        keyed.par_sort_unstable();
+        for pair in keyed.windows(2) {
+            if pair[0].0 == pair[1].0 {
+                union(&mut parent, pair[0].1, pair[1].1);
+            }
+        }
+        drop(keyed);
+
+        // Join the corners of every face
+        for face in 0..face_count {
+            if let Some((&first, rest)) = self.tangent_face_corners(faces, face).split_first() {
+                for &corner in rest {
+                    union(&mut parent, first, corner);
+                }
+            }
+        }
+
+        // Number the parts in order of their first face, then list each part's faces in order
+        let mut part_of_root = vec![u32::MAX; vertex_count];
+        let mut face_part = Vec::with_capacity(face_count);
+        let mut part_sizes: Vec<u32> = Vec::new();
+        for face in 0..face_count {
+            let part = match self.tangent_face_corners(faces, face).first() {
+                Some(&corner) => {
+                    let root = find(&mut parent, corner) as usize;
+                    if part_of_root[root] == u32::MAX {
+                        part_of_root[root] = part_sizes.len() as u32;
+                        part_sizes.push(0);
+                    }
+                    part_of_root[root]
+                }
+                None => continue,
+            };
+            part_sizes[part as usize] += 1;
+            face_part.push((face as u32, part));
+        }
+        drop(part_of_root);
+        drop(parent);
+
+        let mut starts = Vec::with_capacity(part_sizes.len());
+        let mut next = 0u32;
+        for size in &part_sizes {
+            starts.push(next);
+            next += size;
+        }
+        let mut ordered = vec![0u32; face_part.len()];
+        let mut cursor = starts.clone();
+        for (face, part) in face_part {
+            ordered[cursor[part as usize] as usize] = face;
+            cursor[part as usize] += 1;
+        }
+
+        let mut batches = Vec::new();
+        let mut batch = Vec::new();
+        for (part, start) in starts.iter().enumerate() {
+            let start = *start as usize;
+            batch.extend_from_slice(&ordered[start..start + part_sizes[part] as usize]);
+            if batch.len() >= batch_faces {
+                batches.push(std::mem::take(&mut batch));
+            }
+        }
+        if !batch.is_empty() {
+            batches.push(batch);
+        }
+        batches
+    }
+
+    /// MikkTSpace on each batch of [`Mesh::tangent_batches`] in parallel. False when a batch fails.
+    fn batched_tangents(&mut self, faces: &[TangentFace], batches: &[Vec<u32>]) -> bool {
+        let mesh: &Mesh = self;
+        let written: Vec<Option<Vec<(u32, Vec4)>>> = batches
+            .par_iter()
+            .map(|ids| {
+                let mut part = MikkPart::new(mesh, faces, ids);
+                mikktspace::generate_tangents(&mut part).then_some(part.written)
+            })
+            .collect();
+        if written.iter().any(Option::is_none) {
+            return false;
+        }
+
+        for (vertex, tangent) in written.into_iter().flatten().flatten() {
+            if let Some(t) = self.tangents.get_mut(vertex as usize) {
+                *t = tangent;
+            }
+        }
+        true
     }
 
     fn simple_tangents(&mut self) {
@@ -599,6 +748,88 @@ impl mikktspace::Geometry for Mikk<'_> {
         let i = self.vi(face, vert);
         if let Some(t) = self.mesh.tangents.get_mut(i) {
             *t = Vec4::from_array(tangent);
+        }
+    }
+}
+
+/// One batch of [`Mesh::tangent_batches`]: MikkTSpace sees faces `ids` as faces `0..ids.len()`,
+/// then one guard triangle, and the tangents it sets are kept in order to write once every batch
+/// is done.
+///
+/// The guard works around MikkTSpace's neighbour search, which sorts the edges of every vertex
+/// but the last one by their other end: the faces around that vertex can miss their neighbours.
+/// The guard's corners come last and its edges join nothing else, so every face of the batch gets
+/// the neighbours a pass over the whole mesh gives it (that pass loses only the mesh's last vertex,
+/// which the batches do not repeat). The guard also keeps a batch of only degenerate triangles,
+/// which MikkTSpace cannot take alone, from failing.
+struct MikkPart<'a> {
+    mesh: &'a Mesh,
+    faces: &'a [TangentFace],
+    ids: &'a [u32],
+    /// Corner positions of the guard triangle, past every vertex of the batch on x
+    guard: [Vec3; 3],
+    written: Vec<(u32, Vec4)>,
+}
+
+impl<'a> MikkPart<'a> {
+    fn new(mesh: &'a Mesh, faces: &'a [TangentFace], ids: &'a [u32]) -> Self {
+        let mut max = Vec3::splat(f32::MIN);
+        for &id in ids {
+            for &v in mesh.tangent_face_corners(faces, id as usize) {
+                max = max.max(mesh.positions.get(v as usize).copied().unwrap_or_default());
+            }
+        }
+        let max = if max.is_finite() { max } else { Vec3::ZERO };
+        let step = 1.0f32.max(max.abs().max_element() * 1e-3);
+        let corner = max + Vec3::splat(step);
+        let guard = [corner, corner + Vec3::X * step, corner + Vec3::Y * step];
+        MikkPart { mesh, faces, ids, guard, written: Vec::with_capacity(ids.len() * 3) }
+    }
+
+    fn corners(&self, face: usize) -> &[u32] {
+        self.ids.get(face).map_or(&[], |&id| self.mesh.tangent_face_corners(self.faces, id as usize))
+    }
+
+    fn vi(&self, face: usize, vert: usize) -> usize {
+        self.corners(face).get(vert).copied().unwrap_or(0) as usize
+    }
+
+    fn is_guard(&self, face: usize) -> bool {
+        face == self.ids.len()
+    }
+}
+
+impl mikktspace::Geometry for MikkPart<'_> {
+    fn num_faces(&self) -> usize {
+        self.ids.len() + 1
+    }
+    fn num_vertices_of_face(&self, face: usize) -> usize {
+        if self.is_guard(face) { 3 } else { self.corners(face).len() }
+    }
+    fn position(&self, face: usize, vert: usize) -> [f32; 3] {
+        if self.is_guard(face) {
+            return self.guard.get(vert).copied().unwrap_or_default().to_array();
+        }
+        self.mesh.positions.get(self.vi(face, vert)).copied().unwrap_or_default().to_array()
+    }
+    fn normal(&self, face: usize, vert: usize) -> [f32; 3] {
+        if self.is_guard(face) {
+            return Vec3::Z.to_array();
+        }
+        self.mesh.normals.get(self.vi(face, vert)).copied().unwrap_or(Vec3::Y).to_array()
+    }
+    fn tex_coord(&self, face: usize, vert: usize) -> [f32; 2] {
+        if self.is_guard(face) {
+            return [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]].get(vert).copied().unwrap_or_default();
+        }
+        // As in `Mikk`: v flipped to OpenGL's convention
+        let uv = self.mesh.uvs.get(self.vi(face, vert)).copied().unwrap_or_default();
+        [uv.x, 1.0 - uv.y]
+    }
+    fn set_tangent_encoded(&mut self, tangent: [f32; 4], face: usize, vert: usize) {
+        if !self.is_guard(face) {
+            let i = self.vi(face, vert) as u32;
+            self.written.push((i, Vec4::from_array(tangent)));
         }
     }
 }
@@ -992,5 +1223,94 @@ mod tests {
             assert_eq!(m.tangents.len(), 2);
             assert!(m.tangents.iter().all(|t| t.is_finite()), "{:?}", m.tangents);
         }
+    }
+
+    /// Several parts with their faces shuffled together: a sphere, a torus, two cubes at one
+    /// place (separate vertices that MikkTSpace welds into one part), quads, a part of only
+    /// degenerate triangles and a degenerate triangle inside the sphere.
+    fn mixed_parts() -> Mesh {
+        let parts = [
+            (crate::primitives::sphere(1.0, 24, 12), Vec3::ZERO),
+            (crate::primitives::torus(1.0, 0.3, 24, 12), Vec3::new(3.0, 0.0, 0.0)),
+            (crate::primitives::cube(1.0), Vec3::new(0.0, 3.0, 0.0)),
+            (crate::primitives::cube(1.0), Vec3::new(0.0, 3.0, 0.0)),
+        ];
+        // Units of one triangle or one quad (two triangles), shuffled below
+        let mut units: Vec<(Vec<u32>, Vec<u8>)> = Vec::new();
+        let mut mesh = Mesh::default();
+        let add = |part: &Mesh, offset: Vec3, mesh: &mut Mesh| -> u32 {
+            let base = mesh.positions.len() as u32;
+            mesh.positions.extend(part.positions.iter().map(|p| *p + offset));
+            mesh.normals.extend(&part.normals);
+            mesh.uvs.extend(&part.uvs);
+            base
+        };
+        for (part, offset) in &parts {
+            let base = add(part, *offset, &mut mesh);
+            units.extend(part.indices.as_chunks::<3>().0.iter().map(|t| (t.iter().map(|i| i + base).collect(), vec![0])));
+        }
+        for k in 0..6 {
+            let base = add(&quad(), Vec3::new(k as f32 * 2.0, -3.0, 0.0), &mut mesh);
+            units.push((quad().indices.iter().map(|i| i + base).collect(), vec![QUAD_FIRST_MARK, QUAD_SECOND_MARK]));
+        }
+        // A degenerate triangle on sphere vertices, and a part of degenerate triangles only
+        units.push((vec![0, 0, 1], vec![0]));
+        let base = add(&quad(), Vec3::new(0.0, -6.0, 0.0), &mut mesh);
+        units.push((vec![base, base, base + 1], vec![0]));
+        units.push((vec![base + 2, base + 3, base + 3], vec![0]));
+
+        let mut order: Vec<usize> = (0..units.len()).collect();
+        order.sort_by_key(|&i| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17));
+        for i in order {
+            mesh.indices.extend(&units[i].0);
+            mesh.diagonals.extend(&units[i].1);
+        }
+        mesh.materials = vec!["M".into()];
+        mesh.tangents = vec![Vec4::new(1.0, 0.0, 0.0, 1.0); mesh.positions.len()];
+        mesh
+    }
+
+    #[test]
+    fn batched_tangents_match_one_mikktspace_pass_bit_for_bit() {
+        let mesh = mixed_parts();
+        let faces = mesh.tangent_faces();
+        assert!(faces.iter().any(|f| f.count == 4), "the shuffle keeps the quads intact");
+
+        // One guarded pass over every face
+        let all: Vec<u32> = (0..faces.len() as u32).collect();
+        let mut pass = MikkPart::new(&mesh, &faces, &all);
+        assert!(mikktspace::generate_tangents(&mut pass));
+        let mut single = mesh.clone();
+        for (v, t) in pass.written {
+            single.tangents[v as usize] = t;
+        }
+
+        for batch_faces in [1, 7, 64, 500] {
+            let mut batched = mesh.clone();
+            let batches = batched.tangent_batches(&faces, batch_faces);
+            assert!(batches.len() > 1);
+            assert_eq!(batches.iter().map(Vec::len).sum::<usize>(), faces.len(), "every face is in one batch");
+            assert!(batched.batched_tangents(&faces, &batches));
+            let differ: Vec<usize> = (0..mesh.positions.len())
+                .filter(|&v| batched.tangents[v].to_array().map(f32::to_bits) != single.tangents[v].to_array().map(f32::to_bits))
+                .collect();
+            assert!(differ.is_empty(), "batches of {batch_faces} faces: vertices {differ:?} differ");
+        }
+    }
+
+    #[test]
+    fn welded_duplicates_stay_in_one_batch() {
+        // Two quads with separate but identical vertices, and a third quad elsewhere
+        let mut mesh = quad();
+        for offset in [Vec3::ZERO, Vec3::X * 5.0] {
+            let base = mesh.positions.len() as u32;
+            let q = quad();
+            mesh.positions.extend(q.positions.iter().map(|p| *p + offset));
+            mesh.normals.extend(&q.normals);
+            mesh.uvs.extend(&q.uvs);
+            mesh.indices.extend(q.indices.iter().map(|i| i + base));
+        }
+        let batches = mesh.tangent_batches(&[], 1);
+        assert_eq!(batches, vec![vec![0, 1, 2, 3], vec![4, 5]], "the identical quads weld into one part");
     }
 }
