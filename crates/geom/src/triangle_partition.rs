@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::hash::Hash;
 
 use glam::Vec2;
+use rayon::prelude::*;
 
 use crate::Mesh;
 
@@ -15,7 +16,34 @@ pub struct TrianglePartition {
     /// The triangles of each group
     pub groups: Vec<Vec<u32>>,
     /// The index of each triangle's group
-    group_of: HashMap<u32, usize>,
+    group_of: GroupLookup,
+}
+
+/// Group indices of a run of triangles, indexed from the first one; [`GroupLookup::NONE`] marks a triangle of no group
+struct GroupLookup {
+    first: u32,
+    groups: Vec<u32>,
+}
+
+impl GroupLookup {
+    const NONE: u32 = u32::MAX;
+
+    /// Room for every triangle in `triangles`, none grouped yet
+    fn spanning(triangles: &[u32]) -> Self {
+        let (Some(&first), Some(&last)) = (triangles.iter().min(), triangles.iter().max()) else {
+            return Self { first: 0, groups: Vec::new() };
+        };
+        Self { first, groups: vec![Self::NONE; (last - first) as usize + 1] }
+    }
+
+    fn slot(&mut self, triangle: u32) -> Option<&mut u32> {
+        self.groups.get_mut(triangle.checked_sub(self.first)? as usize)
+    }
+
+    fn get(&self, triangle: u32) -> Option<usize> {
+        let group = *self.groups.get(triangle.checked_sub(self.first)? as usize)?;
+        (group != Self::NONE).then_some(group as usize)
+    }
 }
 
 impl TrianglePartition {
@@ -45,24 +73,27 @@ impl TrianglePartition {
         }
 
         let mut groups = Vec::new();
-        let mut group_of = HashMap::with_capacity(triangles.len());
+        let mut group_of = GroupLookup::spanning(&triangles);
         let mut stack = Vec::new();
         for (start, &triangle) in triangles.iter().enumerate() {
-            if group_of.contains_key(&triangle) {
-                continue;
+            let group = groups.len() as u32;
+            match group_of.slot(triangle) {
+                Some(slot) if *slot == GroupLookup::NONE => *slot = group,
+                _ => continue,
             }
 
             let mut members = Vec::new();
             stack.push(start);
-            group_of.insert(triangle, groups.len());
             while let Some(position) = stack.pop() {
                 members.push(triangles[position]);
 
                 // Visit shared edges once even when many collapsed faces share a key
                 for &edge in &edge_ids[offsets[position]..offsets[position + 1]] {
                     for neighbour in std::mem::take(&mut neighbours[edge]) {
-                        if let std::collections::hash_map::Entry::Vacant(entry) = group_of.entry(triangles[neighbour]) {
-                            entry.insert(groups.len());
+                        if let Some(slot) = group_of.slot(triangles[neighbour])
+                            && *slot == GroupLookup::NONE
+                        {
+                            *slot = group;
                             stack.push(neighbour);
                         }
                     }
@@ -74,9 +105,65 @@ impl TrianglePartition {
         TrianglePartition { groups, group_of }
     }
 
+    /// [`TrianglePartition::new`] for edges named by up to three numeric keys per triangle, grouped
+    /// by a parallel sort instead of a hash map: the same groups in the same order, each group's
+    /// triangles in mesh order
+    pub fn from_edge_keys(mesh: &Mesh, material: usize, edges: impl Fn(usize) -> [Option<u64>; 3] + Sync) -> TrianglePartition {
+        let triangles: Vec<u32> = mesh.triangles_of(material).map(|triangle| triangle as u32).collect();
+        let mut keyed: Vec<(u64, u32)> = triangles
+            .par_iter()
+            .enumerate()
+            .flat_map_iter(|(position, &triangle)| edges(triangle as usize).into_iter().flatten().map(move |key| (key, position as u32)))
+            .collect();
+        keyed.par_sort_unstable();
+
+        // Join the triangles that name each key, keeping the smallest position as each part's root
+        let mut parent: Vec<u32> = (0..triangles.len() as u32).collect();
+        let find = |parent: &mut [u32], mut position: u32| {
+            while parent[position as usize] != position {
+                let grandparent = parent[parent[position as usize] as usize];
+                parent[position as usize] = grandparent;
+                position = grandparent;
+            }
+            position
+        };
+        for run in keyed.chunk_by(|a, b| a.0 == b.0) {
+            let mut root = find(&mut parent, run[0].1);
+            for &(_, position) in &run[1..] {
+                let other = find(&mut parent, position);
+                if other != root {
+                    let (low, high) = (root.min(other), root.max(other));
+                    parent[high as usize] = low;
+                    root = low;
+                }
+            }
+        }
+        drop(keyed);
+
+        // A part's group is numbered when its first triangle comes up, as the search in `new` numbers them
+        let mut group_of = GroupLookup::spanning(&triangles);
+        let mut group_of_root = vec![GroupLookup::NONE; triangles.len()];
+        let mut groups: Vec<Vec<u32>> = Vec::new();
+        for (position, &triangle) in triangles.iter().enumerate() {
+            let root = find(&mut parent, position as u32) as usize;
+            if group_of_root[root] == GroupLookup::NONE {
+                group_of_root[root] = groups.len() as u32;
+                groups.push(Vec::new());
+            }
+            let group = group_of_root[root];
+            match group_of.slot(triangle) {
+                Some(slot) if *slot == GroupLookup::NONE => *slot = group,
+                _ => continue,
+            }
+            groups[group as usize].push(triangle);
+        }
+
+        TrianglePartition { groups, group_of }
+    }
+
     /// The index in [`TrianglePartition::groups`] of the group holding `triangle` (None for a triangle of another material)
     pub fn index_of(&self, triangle: u32) -> Option<usize> {
-        self.group_of.get(&triangle).copied()
+        self.group_of.get(triangle)
     }
 
     /// `material`'s UV islands: triangles joined where they share an edge in UV space
